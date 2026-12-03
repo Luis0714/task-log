@@ -13,14 +13,6 @@ type WitFieldsResponse = {
   value?: WitFieldDefinition[];
 };
 
-function normalizeFieldLabel(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "");
-}
-
 export async function listBacklogWitFieldDefinitions(
   auth: AdoCallerAuth,
   workItemType?: string,
@@ -41,14 +33,4 @@ export async function listBacklogWitFieldDefinitions(
       name: field.name?.trim() ?? "",
     }))
     .filter((field) => field.referenceName && field.name);
-}
-
-export async function listResponsableFieldCandidates(
-  auth: AdoCallerAuth,
-  workItemType?: string,
-): Promise<Array<{ referenceName: string; name: string }>> {
-  const fields = await listBacklogWitFieldDefinitions(auth, workItemType);
-  return fields
-    .filter((field) => normalizeFieldLabel(field.name).includes("responsable"))
-    .sort((a, b) => a.name.localeCompare(b.name, "es"));
 }

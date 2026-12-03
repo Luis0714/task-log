@@ -1,9 +1,4 @@
-export type AdoProcessProfileFieldSource =
-  | "env"
-  | "default"
-  | "discovered"
-  | "session"
-  | "manual";
+export type AdoProcessProfileFieldSource = "env" | "default" | "manual";
 
 export type AdoProcessProfileResponsableField = {
   key: string;
@@ -34,8 +29,7 @@ export type AdoProcessProfile = {
   taskDoneState: string;
   /**
    * Campos Responsable configurados por el admin en este proyecto.
-   * Lista vacía = el proyecto no tiene Responsables configurados (cae a
-   * discovery/env).
+   * Lista vacía = el proyecto no tiene Responsables configurados (cae a env).
    */
   responsableFields: readonly AdoProcessProfileResponsableField[];
 };

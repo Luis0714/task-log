@@ -90,7 +90,6 @@ export async function completeEntraOAuthSignIn(
     project,
     taskPilotUserId: userId,
     adoProfile: profile,
-    accessToken,
   });
 
   session.userRole = roleName ?? undefined;

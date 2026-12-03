@@ -15,9 +15,6 @@ vi.mock("@/lib/azure-devops/backlog-item-fields", () => ({
   resolveBacklogResponsableFields: vi.fn(),
   getBacklogItemFetchFieldNames: vi.fn(async () => []),
 }));
-vi.mock("@/lib/azure-devops/backlog-item-field-discovery", () => ({
-  discoverBacklogResponsableFields: vi.fn(async () => []),
-}));
 vi.mock("@/lib/azure-devops/validate-backlog-transition", () => ({
   validateBacklogStateTransition: vi.fn(() => null),
 }));

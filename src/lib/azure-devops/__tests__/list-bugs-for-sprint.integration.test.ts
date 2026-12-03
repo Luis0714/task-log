@@ -2,28 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AdoCallerAuth } from "@/lib/azure-devops/resolve-auth";
 
-// Mock the DB-backed process-profile resolver so the test doesn't need
-// a real DATABASE_URL. The process profile provides the work-item type
-// reference names that the WIQL queries embed.
-vi.mock("@/lib/azure-devops/project-config-resolver", () => ({
-  resolveOrDiscoverProjectConfig: vi.fn(async () => ({
-    workingDateField: "Microsoft.VSTS.Scheduling.StartDate",
-    workingDateFieldSource: "default",
-    configSource: "default",
-    timezone: "America/Bogota",
-    completedWorkField: "Microsoft.VSTS.Scheduling.CompletedWork",
-    originalEstimateField: "Microsoft.VSTS.Scheduling.OriginalEstimate",
-    remainingWorkField: "Microsoft.VSTS.Scheduling.RemainingWork",
-    activityField: "Microsoft.VSTS.Common.Activity",
-    taskWorkItemType: "Task",
-    bugWorkItemType: "Bug",
-    backlogItemType: "Product Backlog Item",
-    taskTodoState: "To Do",
-    taskDoneState: "Done",
-    responsableFields: [],
-  })),
-}));
-
 // The team-field helper makes a network call to resolve area paths;
 // stub it to return no scope so the WIQL doesn't include team conditions.
 vi.mock("@/lib/azure-devops/team-field-values", () => ({

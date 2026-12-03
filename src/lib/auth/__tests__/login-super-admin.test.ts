@@ -118,7 +118,6 @@ describe("loginSuperAdmin", () => {
       team: undefined,
       taskPilotUserId: ADMIN_ID,
       adoProfile: { displayName: "Luis", id: "ado-1" },
-      accessToken: "access",
     });
     expect(session.userRole).toBe("super_admin");
     expect(session.save).toHaveBeenCalled();
