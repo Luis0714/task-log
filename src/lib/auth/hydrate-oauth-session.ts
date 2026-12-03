@@ -1,6 +1,5 @@
 import "server-only";
 
-import { triggerProjectConfigDiscovery } from "@/lib/azure-devops/persist-process-profile";
 import { applyContextDefaultsToSession } from "@/lib/auth/apply-context-defaults-to-session";
 import type { TaskPilotSessionData } from "@/lib/auth/session";
 import { clearSessionCredentials } from "@/lib/auth/session";
@@ -17,7 +16,6 @@ export type OAuthSessionInput = {
   team?: string;
   taskPilotUserId: string;
   adoProfile?: AdoProfileSession;
-  accessToken?: string;
 };
 
 export async function hydrateOAuthSession(
@@ -39,17 +37,4 @@ export async function hydrateOAuthSession(
   }
 
   await applyContextDefaultsToSession(session);
-
-  if (input.accessToken) {
-    try {
-      await triggerProjectConfigDiscovery({
-        mode: "oauth",
-        accessToken: input.accessToken,
-        organization,
-        project,
-      });
-    } catch {
-      // OAuth sigue válido; los campos del proyecto se detectarán en la primera carga.
-    }
-  }
 }

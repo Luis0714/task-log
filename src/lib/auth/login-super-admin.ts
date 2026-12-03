@@ -84,7 +84,6 @@ export async function loginSuperAdmin(
         team: connection.team ?? undefined,
         taskPilotUserId: admin.userId,
         adoProfile,
-        accessToken: tokens.access_token,
       });
     } catch {
       return {

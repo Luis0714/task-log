@@ -5,10 +5,9 @@ import type {
 
 export type BacklogResponsableFieldConfig = {
   /**
-   * Identificador estable del campo. Para campos del env o descubiertos, es
-   * el `referenceName` del campo (p. ej. `Custom.ResponsableIntegrador`).
-   * Roles legacy (`maquetacion`/`integrador`/`qa`) sólo se usan para
-   * compatibilidad hacia atrás y se mapean al `referenceName` correspondiente.
+   * Identificador estable del campo. Para campos de env o de la configuración
+   * global es el `referenceName` del campo, salvo roles legacy
+   * (`maquetacion`/`integrador`/`qa`) que se mapean desde env vars.
    */
   key: BacklogResponsableFieldKey | string;
   referenceName: string;
@@ -29,8 +28,6 @@ type LegacyRole = {
   key: BacklogResponsableFieldKey;
   label: string;
   defaultToCurrentUser: boolean;
-  /** Keyword usada en el label del proceso para descubrir el campo. */
-  labelKeyword: string;
 };
 
 const LEGACY_ROLES: ReadonlyArray<LegacyRole> = [
@@ -38,19 +35,16 @@ const LEGACY_ROLES: ReadonlyArray<LegacyRole> = [
     key: "maquetacion",
     label: "Responsable Maquetación",
     defaultToCurrentUser: true,
-    labelKeyword: "maquet",
   },
   {
     key: "integrador",
     label: "Responsable Integrador",
     defaultToCurrentUser: true,
-    labelKeyword: "integr",
   },
   {
     key: "qa",
     label: "Responsable QA",
     defaultToCurrentUser: false,
-    labelKeyword: "qa",
   },
 ];
 
@@ -59,7 +53,7 @@ function readEnvReferenceName(envKey: string): string | null {
   return value || null;
 }
 
-/** Compatibilidad hacia atrás: lee los 3 roles legacy desde env vars. */
+/** Lee los 3 roles legacy desde las variables `AZDO_PBI_FIELD_*`. */
 export function buildBacklogResponsableFieldsFromEnv(): BacklogResponsableFieldConfig[] {
   const fields: BacklogResponsableFieldConfig[] = [];
 
@@ -79,19 +73,9 @@ export function buildBacklogResponsableFieldsFromEnv(): BacklogResponsableFieldC
   return fields;
 }
 
-/** Keyword legacy usada para hacer matching de un campo descubierto a un rol legacy. */
-export function legacyRoleKeyword(role: BacklogResponsableFieldKey): string {
-  return LEGACY_ROLES.find((r) => r.key === role)?.labelKeyword ?? "";
-}
-
-/** Default legacy para un rol (true para maquet/integrador, false para qa). */
-export function legacyRoleDefaultToCurrentUser(role: BacklogResponsableFieldKey): boolean {
-  return LEGACY_ROLES.find((r) => r.key === role)?.defaultToCurrentUser ?? true;
-}
-
 export function toBacklogResponsableFieldDto(
   config: BacklogResponsableFieldConfig,
-  source: "env" | "discovered",
+  source: "env" | "manual",
 ): BacklogResponsableFieldDto {
   const keyStr = String(config.key);
   const envKey =

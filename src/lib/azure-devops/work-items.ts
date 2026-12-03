@@ -12,12 +12,6 @@ import { listTaskStates } from "@/lib/azure-devops/work-item-type-states";
 import { fetchActivityValues } from "@/lib/azure-devops/activity-values";
 import { resolveIdentityPatchValue } from "@/lib/azure-devops/resolve-identity-patch-value";
 import { ADO_FIELD_DEFAULTS } from "@/lib/azure-devops/ado-field-defaults";
-import {
-  isCompletedWorkReadOnlyError,
-  omitReadOnlyCompletedWork,
-  STANDARD_COMPLETED_WORK_FIELD,
-} from "@/lib/azure-devops/create-task-completed-work";
-import { originalEstimateFields } from "@/lib/azure-devops/original-estimate-field";
 import { resolveAdoProfile } from "@/lib/auth/resolve-ado-profile";
 import {
   buildAssigneeWiqlCondition,
@@ -31,11 +25,7 @@ import {
   runWiqlIdsQuery,
 } from "@/lib/azure-devops/wiql";
 import { resolveWorkingTimeFromFields } from "@/lib/date/ado-datetime";
-import {
-  buildWorkingDateTimeValue,
-  resolveWorkingDateKeyFromFields,
-  toWorkingDateKey,
-} from "@/lib/azure-devops/working-date-field";
+import { resolveWorkingDateKeyFromFields } from "@/lib/azure-devops/working-date-field";
 import {
   fetchWorkItemsBatchWithFieldFallback,
   filterFieldsToProject,
@@ -47,12 +37,14 @@ import {
 import { parseIdentityDisplayName } from "@/lib/azure-devops/identity-field";
 import { mapBacklogItemFields } from "@/lib/azure-devops/map-backlog-item-fields";
 import { parseAdoWorkItemTags } from "@/lib/work-items/ado-work-item-tags";
-import type { WorkItemFieldPatchOp } from "@/lib/azure-devops/work-item-patch";
+import {
+  buildCreateTaskPatchOps,
+  buildUpdateTaskStatePatchOps,
+} from "@/lib/azure-devops/task-patch-ops";
 import {
   pickDefaultCompletedTaskState,
   pickDefaultOpenTaskState,
 } from "@/lib/time-log/task-state-utils";
-import { parseRequiredEmptyFieldsFromAdoError } from "@/lib/azure-devops/ado-rule-errors";
 
 export type { AdoWorkItemOption } from "@/lib/azure-devops/work-items-filters";
 import type { AdoWorkItemOption } from "@/lib/azure-devops/work-items-filters";
@@ -87,15 +79,6 @@ export type CreateTaskParams = {
 export type CreateTaskUnderPbiResult =
   | { ok: true; taskId: number; completedWork: number; markedAsDone: boolean }
   | { ok: false; status: number; body: string };
-
-type JsonPatchOp =
-  | { op: "add"; path: string; value: string | number }
-  | {
-      op: "add";
-      path: "/relations/-";
-      value: { rel: string; url: string };
-    }
-  | { op: "replace"; path: string; value: string | number };
 
 type PbiContextResult =
   | { ok: true; areaPath: string; iterationPath: string }
@@ -182,50 +165,61 @@ export async function createTaskUnderPbi(
     };
   }
 
+  const pbiUrl = `${adoOrgBase(auth)}/_apis/wit/workitems/${params.pbiId}`;
   const ops = buildCreateTaskPatchOps({
-    params: { ...params, activity },
+    title: params.title,
+    hours: params.hours,
+    description: params.description,
+    activity,
+    sprintPath: params.sprintPath,
     pbiContext,
-    processProfile,
+    pbiUrl,
     createState: createState.name,
-    pbiId: params.pbiId,
-    auth,
     assignedTo,
+    processProfile,
   });
 
   const createUrl = `${adoProjectBase(auth)}/_apis/wit/workitems/$${encodeURIComponent(processProfile.taskWorkItemType)}?api-version=7.1`;
-  const postResult = await postCreateTaskOps(auth, createUrl, ops, processProfile.workingDateField);
-  if (postResult.kind === "error") {
+  const postRes = await adoFetch(auth, createUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json-patch+json" },
+    body: JSON.stringify(ops),
+  });
+  if (!postRes.ok) {
+    const errorBody = await postRes.text();
     return {
       ok: false,
-      status: postResult.failure.status,
-      body: postResult.failure.body,
+      status: postRes.status,
+      body: errorBody.slice(0, 500),
     };
   }
 
-  const created = (await postResult.response.json()) as { id?: number };
+  const created = (await postRes.json()) as { id?: number };
   if (!created.id) return missingCreatedTaskIdFailure();
 
   if (!params.markAsDone) {
-    const saved = await saveCompletedWorkAfterCreate({
+    const targetState =
+      taskStates.find((state) => state.category === "InProgress")?.name ??
+      params.state.trim() ??
+      createState.name;
+    const saved = await updateWorkItemState(
+      {
+        workItemId: created.id,
+        state: targetState,
+        workingDate: params.workingDate,
+        workingTime: params.workingTime,
+        completedWork: params.hours,
+      },
       auth,
-      taskId: created.id,
-      hours: params.hours,
-      completedWorkField:
-        processProfile.completedWorkField ?? STANDARD_COMPLETED_WORK_FIELD,
-      taskStates,
-      workingDate: params.workingDate,
-      workingTime: params.workingTime,
-    });
+    );
     if (!saved.ok) {
       return {
         ok: false,
         status: saved.status,
-        body: `La tarea #${created.id} se creó, pero no se pudieron guardar las horas: ${saved.body}`,
+        body: `La tarea #${created.id} se creó, pero no se pudieron guardar las horas ni la fecha: ${saved.body}`,
       };
     }
-  }
 
-  if (!params.markAsDone) {
     return {
       ok: true,
       taskId: created.id,
@@ -248,53 +242,6 @@ type AdoTaskState = {
   category: string;
   color: string;
 };
-
-async function saveCompletedWorkAfterCreate(input: {
-  auth: AdoCallerAuth;
-  taskId: number;
-  hours: number;
-  completedWorkField: string;
-  taskStates: readonly AdoTaskState[];
-  workingDate: string;
-  workingTime: string;
-}): Promise<{ ok: true } | { ok: false; status: number; body: string }> {
-  const direct = await patchCompletedWorkValue(input.auth, input.taskId, input.completedWorkField, input.hours);
-  if (direct.ok) return { ok: true };
-  if (!isCompletedWorkReadOnlyError(direct.body)) return direct;
-
-  const inProgress = input.taskStates.find((state) => state.category === "InProgress");
-  if (!inProgress) return direct;
-
-  const moved = await updateWorkItemState(
-    {
-      workItemId: input.taskId,
-      state: inProgress.name,
-      workingDate: input.workingDate,
-      workingTime: input.workingTime,
-      completedWork: input.hours,
-    },
-    input.auth,
-  );
-  if (!moved.ok) return { ok: false, status: moved.status, body: moved.body };
-  return { ok: true };
-}
-
-async function patchCompletedWorkValue(
-  auth: AdoCallerAuth,
-  taskId: number,
-  field: string,
-  hours: number,
-): Promise<{ ok: true } | { ok: false; status: number; body: string }> {
-  const url = `${adoProjectBase(auth)}/_apis/wit/workitems/${taskId}?api-version=7.1`;
-  const res = await adoFetch(auth, url, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json-patch+json" },
-    body: JSON.stringify([{ op: "add", path: `/fields/${field}`, value: hours }]),
-  });
-  if (res.ok) return { ok: true };
-  const body = await res.text();
-  return { ok: false, status: res.status, body: body.slice(0, 500) };
-}
 
 function pickOpenTaskState(
   taskStates: ReadonlyArray<AdoTaskState>,
@@ -322,66 +269,6 @@ async function validateActivity(
   };
 }
 
-type BuildCreateTaskPatchOpsInput = {
-  params: CreateTaskParams;
-  auth: AdoCallerAuth;
-  pbiContext: { areaPath: string; iterationPath: string };
-  processProfile: Awaited<ReturnType<typeof resolveProcessProfile>>;
-  createState: string;
-  pbiId: number;
-  assignedTo: string | null;
-};
-
-function buildCreateTaskPatchOps(input: BuildCreateTaskPatchOpsInput): JsonPatchOp[] {
-  const { params, auth, pbiContext, processProfile, createState, pbiId, assignedTo } = input;
-  const pbiUrl = `${adoOrgBase(auth)}/_apis/wit/workitems/${pbiId}`;
-  const iterationPath = params.sprintPath.trim() || pbiContext.iterationPath;
-
-  const ops: JsonPatchOp[] = [
-    { op: "add", path: "/fields/System.Title", value: params.title.trim() },
-    { op: "add", path: "/fields/System.State", value: createState },
-    { op: "add", path: `/fields/${AREA_PATH}`, value: pbiContext.areaPath },
-    { op: "add", path: `/fields/${ITERATION_PATH}`, value: iterationPath },
-  ];
-
-  for (const field of originalEstimateFields(processProfile.originalEstimateField)) {
-    pushIfField(ops, field, params.hours);
-  }
-  for (const field of requiredSchedulingFields(processProfile.remainingWorkField)) {
-    pushIfField(ops, field, 0);
-  }
-
-  ops.push(
-    {
-      op: "add",
-      path: `/fields/${processProfile.workingDateField}`,
-      value: buildWorkingDateTimeValue(
-        params.workingDate,
-        params.workingTime,
-        processProfile.timezone,
-      ),
-    },
-    {
-      op: "add",
-      path: "/relations/-",
-      value: { rel: "System.LinkTypes.Hierarchy-Reverse", url: pbiUrl },
-    },
-  );
-
-  pushIfField(ops, ADO_FIELD_DEFAULTS.activityField, params.activity?.trim() ?? "");
-  pushIfField(ops, DESCRIPTION_FIELD, params.description?.trim() ?? "");
-  pushIfField(ops, ASSIGNED_TO, assignedTo ?? "");
-
-  return ops;
-}
-
-function requiredSchedulingFields(configuredField: string | null | undefined): string[] {
-  const standard = ADO_FIELD_DEFAULTS.remainingWorkField;
-  const configured = configuredField?.trim();
-  if (!configured || configured === standard) return [standard];
-  return [configured, standard];
-}
-
 async function resolveRequiredActivity(
   auth: AdoCallerAuth,
   activity?: string,
@@ -390,77 +277,6 @@ async function resolveRequiredActivity(
   if (chosen) return chosen;
   const allowed = await fetchActivityValues(auth);
   return allowed.find((value) => value.trim())?.trim() ?? null;
-}
-
-function pushIfField(ops: JsonPatchOp[], field: string | null, value: string | number): void {
-  if (!field) return;
-  ops.push({ op: "add", path: `/fields/${field}`, value });
-}
-
-type CreateTaskPostResult =
-  | { kind: "ok"; response: Response; omittedCompletedWork: boolean }
-  | { kind: "error"; failure: { ok: false; status: number; body: string } };
-
-async function postCreateTaskOps(
-  auth: AdoCallerAuth,
-  url: string,
-  ops: JsonPatchOp[],
-  workingDateField: string,
-): Promise<CreateTaskPostResult> {
-  const firstRes = await adoFetch(auth, url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json-patch+json" },
-    body: JSON.stringify(ops),
-  });
-  if (firstRes.ok) return { kind: "ok", response: firstRes, omittedCompletedWork: false };
-
-  const errorBody = await firstRes.text();
-  const retryOps = pickRetryOpsForCreateTask(errorBody, firstRes.status, ops, workingDateField);
-  if (!retryOps) {
-    return {
-      kind: "error",
-      failure: { ok: false, status: firstRes.status, body: errorBody.slice(0, 500) },
-    };
-  }
-
-  const retryRes = await adoFetch(auth, url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json-patch+json" },
-    body: JSON.stringify(retryOps),
-  });
-  if (retryRes.ok) {
-    return {
-      kind: "ok",
-      response: retryRes,
-      omittedCompletedWork: isCompletedWorkReadOnlyError(errorBody),
-    };
-  }
-
-  const retryErr = await retryRes.text();
-  return {
-    kind: "error",
-    failure: { ok: false, status: retryRes.status, body: retryErr.slice(0, 500) },
-  };
-}
-
-function pickRetryOpsForCreateTask(
-  errorBody: string,
-  status: number,
-  ops: JsonPatchOp[],
-  workingDateField: string,
-): JsonPatchOp[] | null {
-  if (status !== 400 || !errorBody.includes("TF401320")) return null;
-
-  if (isCompletedWorkReadOnlyError(errorBody)) {
-    return omitReadOnlyCompletedWork(ops);
-  }
-
-  const workingDatePath = `/fields/${workingDateField}`;
-  const hasWorkingDateOp = ops.some(
-    (op) => "path" in op && op.path === workingDatePath,
-  );
-  if (!hasWorkingDateOp) return null;
-  return ops.filter((op) => !("path" in op && op.path === workingDatePath));
 }
 
 async function markCreatedTaskAsDone(input: {
@@ -702,12 +518,7 @@ const DESCRIPTION_FIELD = "System.Description";
 const ACCEPTANCE_CRITERIA_FIELD = "Microsoft.VSTS.Common.AcceptanceCriteria";
 const REPRO_STEPS_FIELD = "Microsoft.VSTS.TCM.ReproSteps";
 const ACTIVITY_FIELD = ADO_FIELD_DEFAULTS.activityField;
-const REOPENED_WORKING_DATE_FIELD = "Custom.ReOpenedWorkingDate";
-const REOPENED_BOOLEAN_FIELD = "Custom.Reopenedboolean";
 
-function isReopenedStateName(state: string): boolean {
-  return state.trim().toLowerCase() === "reopened";
-}
 function parseNumericField(value: AdoFieldScalarValue): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
@@ -1099,310 +910,6 @@ export type UpdateWorkItemStateResult =
   | { ok: true; state: string }
   | { ok: false; status: number; body: string };
 
-function looksLikeDateField(referenceName: string): boolean {
-  const lower = referenceName.toLowerCase();
-  // Cubre los nombres comunes en proyectos Scrum-like: Working Date, Fecha de
-  // trabajo, FechaTrabajo, WorkingDate, FechaTrabajo, FechaInicio, StartDate, etc.
-  return (
-    lower.includes("date") ||
-    lower.includes("fecha") ||
-    lower.includes("working")
-  );
-}
-
-function buildWorkingDatePatchOps(
-  fields: AdoWorkItemFields | undefined,
-  dateKey: string,
-  timeStr: string,
-  timeZone: string,
-  workingDateFieldNames: readonly string[],
-): WorkItemFieldPatchOp[] {
-  const value = buildWorkingDateTimeValue(dateKey, timeStr, timeZone);
-  return workingDateFieldNames.map((fieldName) => {
-    const hadValue =
-      fields?.[fieldName] !== undefined && fields?.[fieldName] !== null && fields?.[fieldName] !== "";
-    return {
-      op: hadValue ? "replace" : "add",
-      path: `/fields/${fieldName}`,
-      value,
-    };
-  });
-}
-
-function buildCompletedWorkPatchOps(
-  fields: AdoWorkItemFields | undefined,
-  hours: number,
-  completedWorkField: string,
-): WorkItemFieldPatchOp[] {
-  const hadValue =
-    fields?.[completedWorkField] !== undefined &&
-    fields?.[completedWorkField] !== null &&
-    fields?.[completedWorkField] !== "";
-
-  return [
-    {
-      op: hadValue ? "replace" : "add",
-      path: `/fields/${completedWorkField}`,
-      value: Math.round(hours * 100) / 100,
-    },
-  ];
-}
-
-type UpdateStateBuildPatchOpsInput = {
-  fields: AdoWorkItemFields | undefined;
-  params: {
-    workingDate?: string;
-    workingTime?: string;
-    completedWork?: number;
-    title?: string;
-    description?: string;
-    activity?: string;
-    reopenedDate?: string;
-  };
-  state: string;
-  processProfile: Awaited<ReturnType<typeof resolveProcessProfile>>;
-  workingDateFieldNamesForUpdate: string[];
-};
-
-function buildUpdateStatePatchOps({
-  fields,
-  params,
-  state,
-  processProfile,
-  workingDateFieldNamesForUpdate,
-}: UpdateStateBuildPatchOpsInput): WorkItemFieldPatchOp[] {
-  const patchOps: WorkItemFieldPatchOp[] = [];
-
-  if (params.workingDate) {
-    patchOps.push(
-      ...buildWorkingDatePatchOps(
-        fields,
-        params.workingDate,
-        params.workingTime ?? "12:00",
-        processProfile.timezone,
-        workingDateFieldNamesForUpdate,
-      ),
-    );
-  }
-
-  if (
-    params.completedWork !== undefined &&
-    Number.isFinite(params.completedWork) &&
-    processProfile.completedWorkField
-  ) {
-    patchOps.push(
-      ...buildCompletedWorkPatchOps(fields, params.completedWork, processProfile.completedWorkField),
-    );
-  }
-
-  if (params.title) {
-    patchOps.push({ op: "replace", path: `/fields/${TITLE}`, value: params.title.trim() });
-  }
-
-  if (params.description !== undefined) {
-    patchOps.push({
-      op: "replace",
-      path: `/fields/${DESCRIPTION_FIELD}`,
-      value: params.description,
-    });
-  }
-
-  if (params.activity) {
-    patchOps.push({
-      op: "replace",
-      path: `/fields/${ACTIVITY_FIELD}`,
-      value: params.activity.trim(),
-    });
-  }
-
-  if (isReopenedStateName(state)) {
-    const reopenedDate = params.reopenedDate ? toWorkingDateKey(params.reopenedDate) : null;
-    if (reopenedDate) {
-      patchOps.push({
-        op: "replace",
-        path: `/fields/${REOPENED_WORKING_DATE_FIELD}`,
-        value: reopenedDate,
-      });
-    }
-    // Custom.Reopenedboolean es integer-typed (default "0" en el proceso).
-    patchOps.push({
-      op: "replace",
-      path: `/fields/${REOPENED_BOOLEAN_FIELD}`,
-      value: 1,
-    });
-  }
-
-  patchOps.push({ op: "replace", path: `/fields/${SYSTEM_STATE}`, value: state });
-  return patchOps;
-}
-
-type RetryPatchInput = {
-  auth: AdoCallerAuth;
-  patchRes: Response;
-  patchOps: WorkItemFieldPatchOp[];
-  patchUrl: string;
-  headers: Record<string, string>;
-  workingDateFieldNamesForUpdate: string[];
-  state: string;
-  workingDate: string | null;
-};
-
-/**
- * Maneja los reintentos del PATCH de estado cuando ADO rechaza la transición
- * por reglas de campos personalizados (Working Date requerido, conflictos de
- * recursos, o campos de fecha marcados como read-only). Si no aplica ningún
- * reintento, devuelve el error original.
- */
-async function retryPatchOnAdoError(input: RetryPatchInput): Promise<UpdateWorkItemStateResult> {
-  const body = await input.patchRes.text();
-  const detection = detectRetryableAdoError(body, input.workingDate, input.patchRes.status);
-  if (!input.workingDate || !detection) return formatUpdateStateFailure(input.patchRes, body);
-
-  if (detection.kind === "missing-date-field") {
-    return retryWithAddedMissingDateFields({
-      auth: input.auth,
-      patchOps: input.patchOps,
-      patchUrl: input.patchUrl,
-      headers: input.headers,
-      workingDate: input.workingDate,
-      body,
-      state: input.state,
-    });
-  }
-
-  if (detection.kind === "read-only-working-date") {
-    return retryWithoutReadOnlyWorkingDate({
-      auth: input.auth,
-      patchOps: input.patchOps,
-      patchUrl: input.patchUrl,
-      headers: input.headers,
-      workingDateFieldNamesForUpdate: input.workingDateFieldNamesForUpdate,
-      state: input.state,
-    });
-  }
-
-  return formatUpdateStateFailure(input.patchRes, body);
-}
-
-type RetryDetection =
-  | { kind: "missing-date-field" }
-  | { kind: "read-only-working-date" }
-  | null;
-
-function detectRetryableAdoError(
-  body: string,
-  workingDate: string | null,
-  status: number,
-): RetryDetection {
-  if (status !== 400 || !workingDate) return null;
-
-  const isRuleError = body.includes("TF401320");
-  const mentionsRequiredDate =
-    /(working date|fecha\s+de\s+trabajo|workingdate)/i.test(body) &&
-    /required|is required|requerid/i.test(body);
-  const isResourceConflict = body.includes("TF400813") || body.includes("TF50027");
-  const isReadOnlyWorkingDate =
-    isRuleError && /(readonly|invalidnotoldvalue)/i.test(body);
-
-  if (isReadOnlyWorkingDate) return { kind: "read-only-working-date" };
-  if (isRuleError || mentionsRequiredDate || isResourceConflict) {
-    return { kind: "missing-date-field" };
-  }
-  return null;
-}
-
-async function retryWithAddedMissingDateFields(input: {
-  auth: AdoCallerAuth;
-  patchOps: WorkItemFieldPatchOp[];
-  patchUrl: string;
-  headers: Record<string, string>;
-  workingDate: string;
-  body: string;
-  state: string;
-}): Promise<UpdateWorkItemStateResult> {
-  const requiredFields = parseRequiredEmptyFieldsFromAdoError(input.body);
-  const patchedPaths = new Set(input.patchOps.map((op) => op.path));
-  const missingDateFields = requiredFields.filter(
-    (f) => !patchedPaths.has(`/fields/${f}`) && looksLikeDateField(f),
-  );
-  if (missingDateFields.length === 0) {
-    return formatGenericUpdateStateFailure(input.body);
-  }
-
-  const retryOps: WorkItemFieldPatchOp[] = [
-    ...input.patchOps,
-    ...missingDateFields.map((f): WorkItemFieldPatchOp => ({
-      op: "add",
-      path: `/fields/${f}`,
-      value: input.workingDate,
-    })),
-  ];
-
-  return executePatchRetry(input, retryOps);
-}
-
-async function retryWithoutReadOnlyWorkingDate(input: {
-  auth: AdoCallerAuth;
-  patchOps: WorkItemFieldPatchOp[];
-  patchUrl: string;
-  headers: Record<string, string>;
-  workingDateFieldNamesForUpdate: string[];
-  state: string;
-}): Promise<UpdateWorkItemStateResult> {
-  const workingDatePaths = new Set(
-    input.workingDateFieldNamesForUpdate.map((f) => `/fields/${f}`),
-  );
-  const retryOps = input.patchOps.filter((op) => !workingDatePaths.has(op.path));
-  if (retryOps.length >= input.patchOps.length) {
-    return { ok: true, state: input.state };
-  }
-  return executePatchRetry(input, retryOps);
-}
-
-async function executePatchRetry(
-  input: {
-    auth: AdoCallerAuth;
-    patchUrl: string;
-    headers: Record<string, string>;
-    state: string;
-  },
-  retryOps: WorkItemFieldPatchOp[],
-): Promise<UpdateWorkItemStateResult> {
-  const retryRes = await adoFetch(input.auth, input.patchUrl, {
-    method: "PATCH",
-    headers: input.headers,
-    body: JSON.stringify(retryOps),
-  });
-  if (!retryRes.ok) {
-    const retryBody = await retryRes.text();
-    return {
-      ok: false,
-      status: retryRes.status,
-      body: retryBody.slice(0, 500) || "No se pudo actualizar el estado del work item.",
-    };
-  }
-  return { ok: true, state: input.state };
-}
-
-function formatUpdateStateFailure(
-  patchRes: Response,
-  body: string,
-): UpdateWorkItemStateResult {
-  return {
-    ok: false,
-    status: patchRes.status,
-    body: body.slice(0, 500) || "No se pudo actualizar el estado del work item.",
-  };
-}
-
-function formatGenericUpdateStateFailure(body: string): UpdateWorkItemStateResult {
-  return {
-    ok: false,
-    status: 400,
-    body: body.slice(0, 500) || "No se pudo actualizar el estado del work item.",
-  };
-}
-
 export async function updateWorkItemState(
   params: {
     workItemId: number;
@@ -1423,7 +930,6 @@ export async function updateWorkItemState(
   }
 
   const processProfile = await resolveProcessProfile(auth);
-  const workingDateFieldNamesForUpdate = [processProfile.workingDateField];
 
   const base = `${adoProjectBase(auth)}/_apis/wit/workitems`;
   const api = "api-version=7.1";
@@ -1434,7 +940,7 @@ export async function updateWorkItemState(
 
   const dateFields = [
     SYSTEM_STATE,
-    ...workingDateFieldNamesForUpdate,
+    processProfile.workingDateField,
     ...processProfile.workItemDateFieldNames,
     ...(processProfile.completedWorkField ? [processProfile.completedWorkField] : []),
   ];
@@ -1455,12 +961,11 @@ export async function updateWorkItemState(
     fields?: AdoWorkItemFields;
   };
 
-  const patchOps = buildUpdateStatePatchOps({
+  const patchOps = buildUpdateTaskStatePatchOps({
     fields: wi.fields,
     params,
     state,
     processProfile,
-    workingDateFieldNamesForUpdate,
   });
 
   const patchUrl = `${base}/${params.workItemId}?${api}`;
@@ -1471,16 +976,12 @@ export async function updateWorkItemState(
   });
 
   if (!patchRes.ok) {
-    return retryPatchOnAdoError({
-      auth,
-      patchRes,
-      patchOps,
-      patchUrl,
-      headers,
-      workingDateFieldNamesForUpdate,
-      state,
-      workingDate: params.workingDate ?? null,
-    });
+    const body = await patchRes.text();
+    return {
+      ok: false,
+      status: patchRes.status,
+      body: body.slice(0, 500) || "No se pudo actualizar el estado del work item.",
+    };
   }
 
   return { ok: true, state };

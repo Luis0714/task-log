@@ -1,9 +1,10 @@
 import { toAdoDateTimeValue } from "@/lib/date/ado-datetime";
 
-export const DEFAULT_WORKING_DATE_FIELD = "Microsoft.VSTS.Scheduling.StartDate";
+export const DEFAULT_WORKING_DATE_FIELD = "Custom.WorkingDate";
 
 export const FALLBACK_DATE_FIELDS = [
   DEFAULT_WORKING_DATE_FIELD,
+  "Microsoft.VSTS.Scheduling.StartDate",
   "Microsoft.VSTS.Scheduling.FinishDate",
   "Microsoft.VSTS.Scheduling.TargetDate",
   "System.CreatedDate",
